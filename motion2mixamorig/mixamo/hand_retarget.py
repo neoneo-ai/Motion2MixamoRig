@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..extractors.hamer import HAND_JOINT_NAMES
+from ..extractors.hamer import HAND_JOINT_NAMES, hand_frame as _hand_frame, mano_frame as _mano_frame
 from .kinematics import MixamoRig, forward_kinematics, normalize
 
 SIDES = ("Left", "Right")  # hand_pose[:, 0] is the left hand, [:, 1] the right
@@ -37,21 +37,6 @@ DEFAULT_SMOOTH_S = 0.08
 def finger_bone(side: str, joint: str) -> str:
     """'index2' on the left -> 'mixamorig:LeftHandIndex2'."""
     return f"mixamorig:{side}Hand{_FINGER[joint[:-1]]}{joint[-1]}"
-
-
-def _hand_frame(wrist: np.ndarray, middle1: np.ndarray, index1: np.ndarray, pinky1: np.ndarray) -> np.ndarray:
-    """Columns: along the fingers, pinky->index, and their cross product (palm normal)."""
-    e1 = normalize(middle1 - wrist)
-    lateral = index1 - pinky1
-    e2 = normalize(lateral - e1 * float(lateral @ e1))
-    return np.stack([e1, e2, np.cross(e1, e2)], axis=1)
-
-
-def _mano_frame(template_joints: np.ndarray, side: str) -> np.ndarray:
-    j = np.asarray(template_joints, dtype=np.float64)
-    if side == "Left":
-        j = j * np.array([-1.0, 1.0, 1.0])  # the hand pass mirrors left hands the same way
-    return _hand_frame(j[MANO_WRIST], j[MANO_MIDDLE1], j[MANO_INDEX1], j[MANO_PINKY1])
 
 
 @dataclass(frozen=True)

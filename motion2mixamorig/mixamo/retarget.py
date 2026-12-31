@@ -25,6 +25,7 @@ from .kinematics import (
     orthonormal_frame,
     pick_closest_aim_twist,
     quat_wxyz,
+    rotation_aligning,
     swing_anim_to_direction,
     world_positions_m,
 )
@@ -511,6 +512,137 @@ def _head_rotation(rig: MixamoRig, world: dict[str, np.ndarray], motion, frame: 
     return frame_anim_from_axes(bone, parent_r, HEAD_REST_LEFT, HEAD_REST_UP, tgt_left, tgt_up)
 
 
+def _axis_angle_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
+    k = normalize(axis)
+    kx = np.array(
+        [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3) + np.sin(angle) * kx + (1.0 - np.cos(angle)) * (kx @ kx)
+
+
+def _hand_has_mano_orient(motion, frame: int, side: str, hands, hand_mapping) -> bool:
+    if hands is None or hand_mapping is None or frame >= int(hands.n_frames):
+        return False
+    if hand_mapping.basis.get(side) is None:
+        return False
+    side_idx = 0 if side == "Left" else 1
+    if not bool(np.asarray(hands.valid[frame], dtype=bool)[side_idx]):
+        return False
+    return (
+        getattr(hands, "orient", None) is not None
+        and getattr(motion, "hand_cam_to_world", None) is not None
+    )
+
+
+FOREARM_TWIST_SHARE = 0.5
+
+
+def _roll_about(r: np.ndarray, axis: np.ndarray) -> float:
+    """Signed roll of rotation `r` about its own rest axis (radians, mod 2π).
+
+    r = swing(axis -> r·axis) · Rot(axis, roll); the swing is removed with the
+    shortest rotation taking `axis` onto `r @ axis`.
+    """
+    swing = rotation_aligning(axis, r @ axis)
+    roll_m = swing.T @ r
+    q = quat_wxyz(roll_m)
+    if float(q[0]) < 0.0:
+        q = -q
+    return 2.0 * float(np.arctan2(float(q[1:] @ axis), float(q[0])))
+
+
+def _angle_wrap(a: float) -> float:
+    return (a + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def _distribute_wrist_twist(
+    rig: MixamoRig,
+    r_anim: dict[str, np.ndarray],
+    q_anim: dict[str, np.ndarray],
+    prev_r_anim: dict[str, np.ndarray] | None,
+    prev_q_anim: dict[str, np.ndarray] | None,
+    side: str,
+    frame: int = -1,
+) -> bool:
+    """Split wrist pronation/supination between the ForeArm roll and the Hand joint.
+
+    [local patch 2026-12-31] The body retarget only aims the arm bones
+    (`swing_anim_to_direction`, roll continuity), while the HaMeR hand pass
+    sets the Hand's absolute world orientation. Any supination the forearm did
+    not pick up (e.g. palms-up with the forearm aimed forward) therefore lands
+    as a 100-180 deg twist on the Hand joint: the hand's final world direction
+    is right, but the wrist looks wrung around. Moving all of it onto the
+    ForeArm roll (its own long axis) then makes the forearm look twisted
+    instead; with no twist bones in this rig the minimax is to split the twist
+    between the two joints. Rolling the ForeArm about the elbow->wrist axis
+    changes neither the elbow/wrist positions nor the Hand's world orientation;
+    the Hand keeps the remaining share (in the forearm frame, about the same
+    axis), so each joint's local roll stays around half.
+    """
+    fore_name = f"mixamorig:{side}ForeArm"
+    hand_name = f"mixamorig:{side}Hand"
+    hand_bone = rig.bones[hand_name]
+    r_fore = np.asarray(r_anim[fore_name], dtype=np.float64)
+    r_hand = np.asarray(r_anim[hand_name], dtype=np.float64)
+    rest_hand = np.asarray(hand_bone.rest_rotation, dtype=np.float64)
+    axis = normalize(rig.child_offset_cm(fore_name, hand_name), np.array([0.0, 1.0, 0.0]))
+    # wrist rotation relative to rest, expressed in the forearm-local frame
+    delta = (rest_hand @ r_hand) @ rest_hand.T
+    q = quat_wxyz(delta)
+    if float(q[0]) < 0.0:
+        q = -q
+    twist = 2.0 * float(np.arctan2(float(q[1:] @ axis), float(q[0])))
+    if abs(twist) < 1e-9:
+        return False
+    # A split twist is no longer invariant under 2π changes of the minimal twist
+    # (half of 2π rotates the forearm by π): near a 180° supinated wrist the
+    # minimal representation flips sign each time the relative rotation crosses
+    # the quaternion double-cover boundary, which would snap both bones by 90°.
+    # Track the continuous branch by comparing the rolled ForeArm's roll about
+    # its own axis (aim swing excluded) with the previous frame's roll.
+    prev_fore = None if prev_r_anim is None else prev_r_anim.get(fore_name)
+    prev_roll = None if prev_fore is None else _roll_about(np.asarray(prev_fore, dtype=np.float64), axis)
+    base_roll = _roll_about(r_fore, axis)
+    # total pronation/supination relative to the twist-free swing (variant invariant)
+    total = base_roll + twist
+    best = None
+    _dbg = []
+    for turns in (0, 1):
+        forearm_roll = FOREARM_TWIST_SHARE * total + turns * np.pi
+        hand_twist = _angle_wrap(total - forearm_roll)
+        if prev_roll is None:
+            score = abs(hand_twist)
+        else:
+            score = abs(_angle_wrap(forearm_roll - prev_roll))
+        _dbg.append((turns, round(float(np.degrees(forearm_roll)), 1), round(float(np.degrees(hand_twist)), 1), round(float(np.degrees(score)), 1)))
+        if best is None or score < best[0]:
+            best = (score, forearm_roll, r_fore)
+    _, forearm_roll, _ = best
+    import os as _os
+    if _os.environ.get("M2MR_TWIST_DEBUG"):
+        import sys as _sys
+        _sys.stderr.write(
+            f"[twist] f{frame} {side} base={np.degrees(base_roll):.1f} twist={np.degrees(twist):.1f} total={np.degrees(_angle_wrap(total)):.1f} "
+            f"prev={None if prev_roll is None else round(float(np.degrees(prev_roll)), 1)} cand={_dbg} chosen={np.degrees(forearm_roll):.1f}\n"
+        )
+    forearm_twist = forearm_roll - base_roll
+    r_fore_new = r_fore @ _axis_angle_matrix(axis, forearm_twist)
+    r_hand_new = (
+        rest_hand.T
+        @ _axis_angle_matrix(axis, -forearm_twist)
+        @ rest_hand
+        @ r_hand
+    )
+    r_anim[fore_name] = r_fore_new
+    r_anim[hand_name] = r_hand_new
+    for name in (fore_name, hand_name):
+        q_prev = None if prev_q_anim is None else prev_q_anim.get(name)
+        q_new, _ = continue_quaternion(quat_wxyz(r_anim[name]), q_prev)
+        q_anim[name] = q_new
+    return True
+
+
 # Bones whose rotation is built from two independent human directions (or is
 # constant). They are fully determined by the current frame's data, so there is
 # no twist ambiguity for the continuity rule to resolve. Letting the rule
@@ -616,6 +748,9 @@ def retarget_one_frame(
         commit("mixamorig:RightHand", _hand_rotation(rig, fk(), motion, frame, "Right",
                                                       None if hand_axes is None else hand_axes.get("Right"),
                                                       hands=hands, hand_mapping=hand_mapping))
+        for side in ("Left", "Right"):
+            if _hand_has_mano_orient(motion, frame, side, hands, hand_mapping):
+                _distribute_wrist_twist(rig, r_anim, q_anim, prev_r_anim, prev_q_anim, side, frame)
     else:
         apply_swings(SWING_TARGETS_NO_CLAVICLE)
         apply_swings(
