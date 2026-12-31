@@ -54,6 +54,7 @@ def build_animation(
     *,
     verbose: bool = True,
     foot_lock: bool = True,
+    foot_lock_ik_smooth_s: float = 0.05,
     asset: YBotAsset | None = None,
     hands: HandMotion | None = None,
     hand_mapping: HandMapping | None = None,
@@ -72,8 +73,19 @@ def build_animation(
         human_pos=[],
     )
     r_prev = q_prev = None
+    hand_axes = {}
+    ybot_rig = getattr(mapping, "ybot_rig", None)
+    if ybot_rig is not None:
+        for side in ("Left", "Right"):
+            try:
+                hand_axes[side] = ybot_rig.child_offset_cm(
+                    f"mixamorig:{side}Hand", f"mixamorig:{side}HandMiddle1"
+                )
+            except KeyError:
+                pass
     for i, frame in enumerate(frames):
-        result = retarget_one_frame(skel, motion, frame, prev_r_anim=r_prev, prev_q_anim=q_prev)
+        result = retarget_one_frame(skel, motion, frame, prev_r_anim=r_prev, prev_q_anim=q_prev,
+                                    hand_axes=hand_axes or None, hands=hands, hand_mapping=hand_mapping)
         hips_cm = joint_mixamo(motion, frame, "pelvis") / skel.meters_per_unit
 
         mix_pos = world_positions_m(
@@ -105,10 +117,12 @@ def build_animation(
     contact_frames = None if contact is None else np.asarray(contact)[list(frames)]
     if foot_lock and contact_frames is not None and len(frames) > 1:
         anim.r_anim_skeleton, _ = lock_feet(
-            skel, anim.r_anim_skeleton, anim.hips_cm_skeleton, contact_frames, anim.fps
+            skel, anim.r_anim_skeleton, anim.hips_cm_skeleton, contact_frames, anim.fps,
+            ik_smooth_s=foot_lock_ik_smooth_s,
         )
         anim.r_anim_rig, stats = lock_feet(
-            mapping.ybot_rig, anim.r_anim_rig, anim.hips_cm_rig, contact_frames, anim.fps
+            mapping.ybot_rig, anim.r_anim_rig, anim.hips_cm_rig, contact_frames, anim.fps,
+            ik_smooth_s=foot_lock_ik_smooth_s,
         )
         anim.mixamo_pos = [
             world_positions_m(skel, forward_kinematics(skel, r, hips_translation_cm=h))

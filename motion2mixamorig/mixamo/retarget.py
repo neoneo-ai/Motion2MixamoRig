@@ -13,6 +13,7 @@ import numpy as np
 
 from .kinematics import (
     MixamoRig,
+    R_BODY_ALIGN,
     anim_from_world_rotation,
     continue_quaternion,
     forward_kinematics,
@@ -56,6 +57,12 @@ CONTROLLED = (
 # Mixamo bone → (human parent joint, human child joint) used as the aim vector.
 # Spine2 uses a chest frame (not a single swing) so clavicle attachments keep the right twist.
 #
+# Spine/Spine1 aim global pelvis→torso vectors, not pelvis→spine1 / spine1→spine2
+# local segment vectors. SMPL's spine chain is dense (pelvis, spine1, spine2, spine3,
+# neck); mapping each Mixamo spine bone to its adjacent SMPL segment transfers the
+# local curvature, producing a strongly arched back. Aiming global torso vectors keeps
+# the Mixamo spine chain straight while preserving lean/yaw.
+#
 # Neck/Head must not aim along SMPL neck→head. That vector is a short (~9 cm)
 # skull-center offset, often 50–70° from vertical, and flops Mixamo's longer
 # neck/head bones. spine3→head is the stable head-up (skull above the chest)
@@ -67,10 +74,20 @@ CONTROLLED = (
 # neck/head bones. Neck/Head therefore swing local +Y.
 NECK_HEAD = ("mixamorig:Neck", "mixamorig:Head")
 NECK_HEAD_AIM_LOCAL = np.array([0.0, 1.0, 0.0])
+SPINE_GLOBAL_AIM = {
+    "mixamorig:Spine": ("pelvis", "spine3"),
+    "mixamorig:Spine1": ("pelvis", "neck"),
+    "mixamorig:Spine2": ("pelvis", "neck"),
+}
+
+# Mixamo Head rest local axes. The bone's animation channel is rest-relative;
+# Head rest identity gives local +X = anatomical left and +Y = head up.
+HEAD_REST_LEFT = np.array([1.0, 0.0, 0.0])
+HEAD_REST_UP = np.array([0.0, 1.0, 0.0])
 
 SWING_TARGETS = {
-    "mixamorig:Spine": ("spine1", "spine2"),
-    "mixamorig:Spine1": ("spine2", "spine3"),
+    "mixamorig:Spine": SPINE_GLOBAL_AIM["mixamorig:Spine"],
+    "mixamorig:Spine1": SPINE_GLOBAL_AIM["mixamorig:Spine1"],
     "mixamorig:Neck": ("spine3", "head"),
     "mixamorig:Head": ("spine3", "head"),
     "mixamorig:LeftShoulder": ("left_collar", "left_shoulder"),
@@ -86,9 +103,9 @@ SWING_TARGETS = {
 }
 
 SWING_TARGETS_NO_CLAVICLE = {
-    "mixamorig:Spine": ("spine1", "spine2"),
-    "mixamorig:Spine1": ("spine2", "spine3"),
-    "mixamorig:Spine2": ("spine3", "neck"),
+    "mixamorig:Spine": SPINE_GLOBAL_AIM["mixamorig:Spine"],
+    "mixamorig:Spine1": SPINE_GLOBAL_AIM["mixamorig:Spine1"],
+    "mixamorig:Spine2": SPINE_GLOBAL_AIM["mixamorig:Spine2"],
     "mixamorig:LeftArm": ("left_shoulder", "left_elbow"),
     "mixamorig:LeftForeArm": ("left_elbow", "left_wrist"),
     "mixamorig:RightArm": ("right_shoulder", "right_elbow"),
@@ -361,7 +378,7 @@ def _spine2_chest_rotation(rig: MixamoRig, world: dict[str, np.ndarray], motion,
         rest_left,
         rest_up,
         joint_mixamo(motion, frame, "left_collar") - joint_mixamo(motion, frame, "right_collar"),
-        joint_mixamo(motion, frame, "neck") - joint_mixamo(motion, frame, "spine3"),
+        human_dir(motion, frame, "pelvis", "neck"),
     )
 
 
@@ -392,15 +409,106 @@ def _foot_rotation(rig: MixamoRig, world: dict[str, np.ndarray], motion, frame: 
     )
 
 
-def _hand_rotation(rig: MixamoRig, world: dict[str, np.ndarray], motion, frame: int, side: str) -> np.ndarray:
-    """Aim Mixamo Hand local +Y along Human wrist→hand. No finger bones in the core rig."""
+def _hand_rotation(rig: MixamoRig, world: dict[str, np.ndarray], motion, frame: int, side: str,
+                   d_local: np.ndarray | None = None, *, hands=None, hand_mapping=None) -> np.ndarray:
+    """Aim Mixamo Hand using MANO data when available.
+
+    [local patch 2026-12-29] Rest axis is measured from the full rig (Hand→Middle1
+    bind-local offset, passed in by build_animation from ybot_rig), not the hardcoded
+    local +Y: in Y_Bot.fbx (from ybot.glb) the Hand bone's local +Y is the palm normal
+    (world up in T-pose), 90° from the fingers — aiming +Y at the wrist→hand direction
+    bent every wrist ~90° in all clips.
+
+    The wrist→palm direction only fixes the finger axis; palm twist is free. When the
+    hand pass is present, use the MANO wrist global rotation through the measured
+    MANO→Mixamo Hand basis to lock finger/lateral axes, which fixes palm normal.
+    """
     hand = f"mixamorig:{side}Hand"
     wrist_j = "left_wrist" if side == "Left" else "right_wrist"
     palm_j = "left_hand" if side == "Left" else "right_hand"
     tgt = human_dir(motion, frame, wrist_j, palm_j)
+    bone = rig.bones[hand]
+    parent_r = world[bone.parent][:3, :3] if bone.parent else np.eye(3)
+    if hand_mapping is not None and hands is not None and frame < int(hands.n_frames):
+        side_idx = 0 if side == "Left" else 1
+        c = hand_mapping.basis.get(side)
+        valid = np.asarray(hands.valid[frame], dtype=bool)
+        if c is not None and bool(valid[side_idx]):
+            orient = getattr(hands, "orient", None)
+            cam_to_world = getattr(motion, "hand_cam_to_world", None)
+            if orient is not None and cam_to_world is not None:
+                # [local patch 2026-12-30] true hand orientation from HaMeR's wrist
+                # global_orient (camera frame, MANO template axes). hand_pose[..., 0]
+                # is the index1 finger joint, not the wrist — the old path below
+                # derived the palm twist from a finger curl.
+                #   D = R_BODY_ALIGN @ R_c2w @ Q_cam   (template axes -> Mixamo world)
+                #   hand axes in world = D @ A_side ; local rest axes B_side = C @ A_side
+                from .hand_retarget import _mano_frame
+
+                q_cam = np.asarray(orient[frame, side_idx], dtype=np.float64)
+                a = _mano_frame(hands.template_joints, side)
+                b = c @ a
+                d_mat = R_BODY_ALIGN @ np.asarray(cam_to_world, dtype=np.float64) @ q_cam
+                return frame_anim_from_axes(
+                    bone,
+                    parent_r,
+                    b[:, 0],
+                    b[:, 1],
+                    d_mat @ a[:, 0],
+                    d_mat @ a[:, 1],
+                )
+            r_mano = np.asarray(hands.pose[frame, side_idx, 0], dtype=np.float64)
+            r_rest = bone.rest_rotation
+            r_hand_rest_world = parent_r @ r_rest
+            tgt_finger_world = normalize(r_hand_rest_world @ (c @ r_mano[:, 0]), tgt.copy())
+            tgt_lateral_world = normalize(r_hand_rest_world @ (c @ r_mano[:, 1]), tgt.copy())
+            return frame_anim_from_axes(
+                bone,
+                parent_r,
+                c[:, 0],
+                c[:, 1],
+                tgt_finger_world,
+                tgt_lateral_world,
+            )
     if float(np.linalg.norm(tgt)) < 1e-4:
         return np.eye(3)
-    return swing_anim_to_direction(rig, world, hand, None, tgt, d_local=HAND_LOCAL_AXIS)
+    if d_local is None:
+        middle = f"mixamorig:{side}HandMiddle1"
+        if middle in rig.bones:
+            d_local = rig.child_offset_cm(hand, middle)
+        else:
+            d_local = HAND_LOCAL_AXIS
+    return swing_anim_to_direction(rig, world, hand, None, tgt, d_local=d_local)
+
+
+def _head_rotation(rig: MixamoRig, world: dict[str, np.ndarray], motion, frame: int) -> np.ndarray:
+    """Map SMPL head global orientation to Mixamo Head twist.
+
+    Head aim alone does not preserve yaw: the neck/head bones only get pitched
+    when we aim local +Y. Older clips therefore have a frozen Head bone. When
+    the skeleton carries `joint_rotations`, use SMPL head local X/Y axes as the
+    Mixamo Head left/up target frame.
+    """
+    bone = rig.bones["mixamorig:Head"]
+    parent_r = world[bone.parent][:3, :3] if bone.parent else np.eye(3)
+    rotations = getattr(motion, "joint_rotations", None)
+    if rotations is None:
+        return swing_anim_to_direction(
+            rig,
+            world,
+            "mixamorig:Head",
+            AIM_CHILD.get("mixamorig:Head"),
+            human_dir(motion, frame, "spine3", "head"),
+            d_local=NECK_HEAD_AIM_LOCAL,
+        )
+    idx = motion.index("head")
+    r_head = np.asarray(rotations[frame, idx], dtype=np.float64)
+    # SMPL head local axes: +X is anatomical left, +Y is head up, +Z is face
+    # forward. human_to_mixamo maps human -X to Mixamo +X and -Z to +Z, so
+    # R0/R1 land on the Mixamo Head rest axes (left/up) directly.
+    tgt_left = normalize(R_BODY_ALIGN @ r_head[:, 0], HEAD_REST_LEFT.copy())
+    tgt_up = normalize(R_BODY_ALIGN @ r_head[:, 1], HEAD_REST_UP.copy())
+    return frame_anim_from_axes(bone, parent_r, HEAD_REST_LEFT, HEAD_REST_UP, tgt_left, tgt_up)
 
 
 # Bones whose rotation is built from two independent human directions (or is
@@ -429,6 +537,9 @@ def retarget_one_frame(
     legs: bool = True,
     prev_r_anim: dict[str, np.ndarray] | None = None,
     prev_q_anim: dict[str, np.ndarray] | None = None,
+    hand_axes: dict[str, np.ndarray] | None = None,
+    hands=None,
+    hand_mapping=None,
 ) -> FrameRetarget:
     hips_t_cm = joint_mixamo(motion, frame, "pelvis") / rig.meters_per_unit
     r_anim = {name: np.eye(3) for name in rig.order}
@@ -441,9 +552,17 @@ def retarget_one_frame(
 
     def commit(name: str, rotation: np.ndarray) -> None:
         q_prev = None if prev_q_anim is None else prev_q_anim.get(name)
-        if name in FULLY_DETERMINED:
-            # Trust the data over history; only the aim-ambiguous bones below
-            # get the anti-twist continuity.
+        head_is_framed = name == "mixamorig:Head" and getattr(motion, "joint_rotations", None) is not None
+        # [local patch 2026-12-30 C] 带手数据的手骨不走 twist 闩：MANO 路径每帧唯一确定旋转，
+        # 闩只会把早期锁错的 180° 变体续成一整条（掌向 180° 的真凶候选）。
+        # 无手数据的手骨保持闩（aim 不定）。测试 C：不翻目标符号，只去闩。
+        hand_is_framed = (
+            name in ("mixamorig:LeftHand", "mixamorig:RightHand")
+            and hands is not None
+            and hand_mapping is not None
+            and frame < int(hands.n_frames)
+        )
+        if name in FULLY_DETERMINED or head_is_framed or hand_is_framed:
             r_pick, did_twist = np.asarray(rotation, dtype=np.float64), False
         else:
             axis = swing_aim_local(rig, name) if name in AIM_CHILD or name in NECK_HEAD else local_aim_axis(rig, name)
@@ -482,7 +601,6 @@ def retarget_one_frame(
         apply_swings(
             {
                 "mixamorig:Neck": SWING_TARGETS["mixamorig:Neck"],
-                "mixamorig:Head": SWING_TARGETS["mixamorig:Head"],
                 "mixamorig:LeftShoulder": SWING_TARGETS["mixamorig:LeftShoulder"],
                 "mixamorig:LeftArm": SWING_TARGETS["mixamorig:LeftArm"],
                 "mixamorig:LeftForeArm": SWING_TARGETS["mixamorig:LeftForeArm"],
@@ -491,16 +609,21 @@ def retarget_one_frame(
                 "mixamorig:RightForeArm": SWING_TARGETS["mixamorig:RightForeArm"],
             }
         )
-        commit("mixamorig:LeftHand", _hand_rotation(rig, fk(), motion, frame, "Left"))
-        commit("mixamorig:RightHand", _hand_rotation(rig, fk(), motion, frame, "Right"))
+        commit("mixamorig:Head", _head_rotation(rig, fk(), motion, frame))
+        commit("mixamorig:LeftHand", _hand_rotation(rig, fk(), motion, frame, "Left",
+                                                      None if hand_axes is None else hand_axes.get("Left"),
+                                                      hands=hands, hand_mapping=hand_mapping))
+        commit("mixamorig:RightHand", _hand_rotation(rig, fk(), motion, frame, "Right",
+                                                      None if hand_axes is None else hand_axes.get("Right"),
+                                                      hands=hands, hand_mapping=hand_mapping))
     else:
         apply_swings(SWING_TARGETS_NO_CLAVICLE)
         apply_swings(
             {
                 "mixamorig:Neck": SWING_TARGETS["mixamorig:Neck"],
-                "mixamorig:Head": SWING_TARGETS["mixamorig:Head"],
             }
         )
+        commit("mixamorig:Head", _head_rotation(rig, fk(), motion, frame))
     if legs:
         apply_swings(
             {

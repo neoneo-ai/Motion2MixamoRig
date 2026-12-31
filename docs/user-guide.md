@@ -164,7 +164,7 @@ in the Setup box under **UI Language**.
 | SMPL-X model: missing | Do step 4 again and pick `SMPLX_NEUTRAL.npz` |
 | MANO hand model: missing | Turn on **Detect Hands**, then **Choose MANO Hand Model…** and pick `MANO_RIGHT.pkl` |
 | Mixamo FBX invalid | Download the character again as **FBX Binary**, **T-pose** |
-| Input contains multiple people | Use a clip with only one person |
+| Input contains multiple people | In the Blender add-on, use a clip with only one person. Multi-person videos are available from the command line with `m2mr run --people 0` (one output per tracked person) |
 | No person was detected | Make sure the whole body is visible and well lit |
 | Pipeline process exited unexpectedly | Click **View Full Log** |
 

@@ -121,6 +121,9 @@ class HandMotion:
     template_joints: np.ndarray  # (16, 3) MANO right-hand rest joints
     fps: float
     smoothed_s: float
+    # (F, 2, 3, 3) wrist global orientation in the camera frame (HaMeR global_orient).
+    # pose[..., 0] is the index1 finger joint, NOT the wrist orientation.
+    orient: np.ndarray | None = None
 
     @property
     def n_frames(self) -> int:
@@ -204,6 +207,24 @@ def smooth_hand_pose(pose: np.ndarray, valid: np.ndarray, fps: float, sigma_s: f
             flip = np.sum(q[f] * q[f - 1], axis=-1) < 0
             q[f, flip] *= -1
         w_valid = valid[:, s].astype(np.float64)
+        # [local patch 2026-12-29] medoid prefilter (5-frame window) before Gaussian:
+        # HaMeR single-frame finger estimates flicker between open/bent modes
+        # (e.g. 15°<->95° frame to frame); Gaussian alone averages the spikes into a
+        # half-bent hand. Pick the medoid rotation per joint/window first.
+        half = 2
+        q_med = q.copy()
+        for f in range(n):
+            idx = np.arange(max(0, f - half), min(n, f + half + 1))
+            idx = idx[valid[idx, s]]
+            w = len(idx)
+            if w < 3:
+                continue
+            cand = q[idx]  # (w, 15, 4)
+            dots = np.abs(np.einsum('ikd,jkd->ijk', cand, cand))  # (w, w, 15)
+            score = np.arccos(np.clip(dots, -1.0, 1.0)).sum(axis=1)  # (w, 15)
+            best = np.argmin(score, axis=0)
+            q_med[f] = cand[best, np.arange(cand.shape[1])]
+        q = q_med
         acc = np.zeros_like(q)
         wsum = np.zeros(n)
         for off, k in zip(offsets, kernel):
@@ -236,5 +257,19 @@ def load_hand_motion(skeleton_npz: Path, *, smooth_s: float = DEFAULT_SMOOTH_S) 
 
             with np.load(ensure_mano_npz()) as mano:
                 template = np.asarray(mano["J"], dtype=np.float64)
-    pose, valid = smooth_hand_pose(pose, valid, fps, smooth_s)
-    return HandMotion(pose=pose, valid=valid, template_joints=template, fps=fps, smoothed_s=float(smooth_s))
+        orient_raw = (
+            np.asarray(data["hand_orient"], dtype=np.float64)
+            if "hand_orient" in data.files
+            else None
+        )
+    raw_valid = valid.copy()
+    pose, valid = smooth_hand_pose(pose, raw_valid, fps, smooth_s)
+    orient = None
+    if orient_raw is not None:
+        # same temporal prefilter/smoothing as the finger rotations (wrist roll jitter)
+        orient, _ = smooth_hand_pose(orient_raw[:, :, None, :, :], raw_valid, fps, smooth_s)
+        orient = orient[:, :, 0]
+    return HandMotion(
+        pose=pose, valid=valid, template_joints=template, fps=fps,
+        smoothed_s=float(smooth_s), orient=orient,
+    )

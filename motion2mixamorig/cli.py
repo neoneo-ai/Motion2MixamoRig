@@ -4,6 +4,7 @@
     m2mr run                    latest video in assets/video/ + default Y Bot
     m2mr run --video V --rig R  pick the inputs explicitly (flags combine freely)
     m2mr run --image I --rig R  still photo -> 3D pose on the same Mixamo path
+    m2mr run --people 0         multi-person video -> one GLB per tracked person
     m2mr run --set-extractor NAME   choose how the skeleton is recovered (default: gvhmr)
     m2mr run --detect-hands         also run that extractor's hand model (GVHMR: HaMeR)
 
@@ -197,14 +198,26 @@ def preflight(args: argparse.Namespace) -> tuple[Path | None, Path, Path | None,
     image: Path | None = None
     want_image = getattr(args, "image", None) is not None
     want_video = bool(getattr(args, "video", None))
+    skeleton_arg = Path(args.skeleton) if getattr(args, "skeleton", None) else None
+    people = max(0, int(getattr(args, "people", 1)))
+    allow_multi = people != 1
 
-    if want_image and want_video:
+    def video_checker(path: Path) -> str | None:
+        return checks.check_video(path, allow_multi=allow_multi)
+
+    if skeleton_arg is not None and not want_image and not want_video:
+        # Skeleton reuse does not need a video/image; previews do, and pipeline
+        # rejects `--no-preview` being off for this source-free path.
+        pass
+    elif want_image and want_video:
         check(
             "input source       --video / --image",
             False,
             "pass only one of --video or --image",
         )
     elif want_image:
+        if allow_multi:
+            check("multi-person --image", False, "--people needs a video, not --image")
         if args.image:
             image = Path(args.image)
             check(f"input image        {image}", image.exists(), "check the --image path")
@@ -226,13 +239,15 @@ def preflight(args: argparse.Namespace) -> tuple[Path | None, Path, Path | None,
     elif want_video:
         video = Path(args.video)
         if video.exists() and paths.is_image(video):
+            if allow_multi:
+                check("multi-person --video", False, "--people needs a video, not a still")
             image = video
             video = None
             print(f"{OK} input image        {image}  (detected from --video path)")
             check_content(f"image is usable    {image.name}", image, checks.check_image)
         else:
             check(f"input video        {video}", video.exists(), "check the --video path")
-            check_content(f"video is usable    {video.name}", video, checks.check_video)
+            check_content(f"video is usable    {video.name}", video, video_checker)
     else:
         video = paths.latest_video()
         if video is None:
@@ -253,7 +268,7 @@ def preflight(args: argparse.Namespace) -> tuple[Path | None, Path, Path | None,
                 True,
                 VIDEO_HINT + ", or pass --video",
             )
-            check_content(f"video is usable    {video.name}", video, checks.check_video)
+            check_content(f"video is usable    {video.name}", video, video_checker)
 
     # Rig: --rig wins, else Y_Bot.fbx, else the first .fbx in assets/mixamo/.
     if args.rig:
@@ -284,6 +299,8 @@ def preflight(args: argparse.Namespace) -> tuple[Path | None, Path, Path | None,
 
     skeleton = Path(args.skeleton) if args.skeleton else None
     if skeleton is not None:
+        if allow_multi:
+            check("multi-person --skeleton", False, "--people needs a video; --skeleton is single-person")
         check(
             f"skeleton npz       {skeleton}",
             skeleton.exists(),
@@ -380,6 +397,8 @@ def run(args: argparse.Namespace) -> int:
             progress=progress,
             no_preview=bool(getattr(args, "no_preview", False)),
             foot_lock=not bool(getattr(args, "no_foot_lock", False)),
+            people=max(0, int(getattr(args, "people", 1))),
+            foot_lock_ik_smooth_s=float(getattr(args, "foot_lock_smooth", 0.05)),
         )
     except Exception:
         import traceback
@@ -428,6 +447,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--skeleton",
         help="reuse a previous run's skeleton_motion.npz and skip extraction",
     )
+    p_run.add_argument(
+        "--people",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "extract N tracked people from a multi-person video (0 = every tracked person). "
+            "Default 1 keeps the single-subject rule and rejects group shots"
+        ),
+    )
     _add_extractor_arg(p_run)
     _add_detect_hands_arg(p_run)
     p_run.add_argument(
@@ -463,6 +492,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-foot-lock",
         action="store_true",
         help="do not pin planted feet (keeps the raw retarget, feet may slide)",
+    )
+    p_run.add_argument(
+        "--foot-lock-smooth",
+        type=float,
+        default=0.05,
+        metavar="SECONDS",
+        help=(
+            "low-pass the foot-lock IK inputs (hip/knee/ankle/ball) by this much "
+            "before solving, which damps knee jitter without unlocking the foot; "
+            "0 disables it (default: 0.05)"
+        ),
     )
 
     p_diag = sub.add_parser(

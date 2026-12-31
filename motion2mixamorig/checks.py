@@ -61,8 +61,13 @@ def _count_people(frame) -> int:
     return n
 
 
-def check_video(path: Path) -> str | None:
-    """Decodable, and a single person on the sampled frames — not a group."""
+def check_video(path: Path, *, allow_multi: bool = False) -> str | None:
+    """Decodable, and at least one person on the sampled frames.
+
+    The default pipeline maps one body to one rig, so a group is a hard stop
+    unless `--people` was requested. With `allow_multi`, extraction chooses one
+    tracked subject per requested person.
+    """
     import cv2
 
     cap = cv2.VideoCapture(str(path))
@@ -96,11 +101,12 @@ def check_video(path: Path) -> str | None:
     if not counts:
         return "could not read frames to count people — re-export the clip as a plain mp4"
     crowded = [c for c in counts if c >= 2]
-    if crowded:
+    if crowded and not allow_multi:
         peak = max(counts)
         return (
             f"shows about {peak} people in frame — this pipeline maps one body "
-            "to one Mixamo rig. Use a clip with a single, clearly visible person"
+            "to one Mixamo rig. Use a clip with a single, clearly visible person, "
+            "or pass --people 0 / --people N to extract tracked people"
         )
     if max(counts) < 1:
         return (

@@ -143,7 +143,7 @@ Blender 的语言；可以在设置框的 **界面语言**（UI Language）里�
 | **SMPL-X 模型：缺失**（SMPL-X model: missing） | 重新做第 4 步，选中 `SMPLX_NEUTRAL.npz` |
 | **MANO 手部模型：缺失**（MANO hand model: missing） | 打开 **检测手部**，再点 **选择 MANO 手部模型…**，选中 `MANO_RIGHT.pkl` |
 | **Mixamo FBX 无效**（Mixamo FBX invalid） | 重新下载角色，格式选 **FBX Binary**，姿势选 **T-pose** |
-| **输入里有多个人**（Input contains multiple people） | 换一段只有一个人的片段 |
+| **输入里有多个人**（Input contains multiple people） | Blender 插件里换一段只有一个人的片段；多人视频走命令行 `m2mr run --people 0`，逐人输出一份动作 |
 | **输入里没有检测到人**（No person was detected in the input） | 确保全身可见、光线充足 |
 | **流水线进程意外退出**（Pipeline process exited unexpectedly） | 点击 **查看完整日志** |
 

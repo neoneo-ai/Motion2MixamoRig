@@ -14,7 +14,7 @@
 
 把影片中人物的動作，或一張照片裡的姿勢，轉移到用 Adobe Mixamo rig 好的 3D 角色上。
 
-給遊戲開發者：輸入一段**單人**動作影片（或一張人物照片）和一個 Mixamo 角色，就會輸出預覽影片，以及可以直接放進 Blender / Unity 的已蒙皮角色檔（`.glb`）。
+給遊戲開發者：輸入一段**單人**動作影片（或一張人物照片）和一個 Mixamo 角色，就會輸出預覽影片，以及可以直接放進 Blender / Unity 的已蒙皮角色檔（`.glb`）。多人影片可用 `m2mr run --people 0`：逐人追蹤畫面裡的人，輸出每人一份 `.glb`。
 
 > Motion2MixamoRig 目前仍在實驗階段。v0.1.8 是命令列工作流程。本儲存庫另外提供一個 Blender 4.2+ Extension，會在外部的 Python 環境中執行同一條 pipeline。從原始碼建置外掛：[`blender_extension/README.md`](../../blender_extension/README.md)。
 
@@ -81,7 +81,7 @@ pip install --upgrade pip setuptools wheel \
 |---|---|---|
 | SMPL-X 人體模型 | `assets/body_models/smplx/SMPLX_NEUTRAL.npz` | 在 [SMPL-X](https://smpl-x.is.tue.mpg.de/) 註冊後下載 |
 | Mixamo 角色 FBX | `assets/mixamo/Y_Bot.fbx` | 用 Adobe 帳號從 [Mixamo](https://www.mixamo.com) 下載 Y Bot（或其他用 Mixamo rig 好的角色） |
-| 動作影片 | `assets/video/<your_clip>.mp4` | **只有一個人**、人物清楚可見、**從頭到腳全程都在畫面內**（可以放多個檔案，每次執行會使用最新加入的那一個） |
+| 動作影片 | `assets/video/<your_clip>.mp4` | 預設要求**只有一個人**、人物清楚可見、**從頭到腳全程都在畫面內**。加上 `--people 0` 時可跑多人影片，每個被追蹤到的人都會單獨輸出 |
 | 姿勢照片（選用） | `assets/image/<your_photo>.jpg` | **只有一個人**、人物清楚可見、**從頭到腳都在畫面內**。搭配 `--image` 使用 |
 | MANO 右手模型（只有 `--detect-hands` 才需要） | `assets/body_models/mano/MANO_RIGHT.pkl` | 在 [MANO](https://mano.is.tue.mpg.de/) 註冊後下載 **Models & Code**。只跑身體時不需要這個檔案 |
 
@@ -90,7 +90,7 @@ pip install --upgrade pip setuptools wheel \
 會自動使用 `assets/mixamo/` 中的第一個 `.fbx`。
 
 `assets/video/` 可以放多個影片檔。沒有指定 `--video` 或 `--image` 時，會使用**最後放進 `assets/video/` 的影片**；如果這個資料夾是空的，就改用 `assets/image/` 中最新的一張照片。
-每段影片或每張照片中只能有一個人，而且人物必須**從頭到腳都在畫面內**，不能被裁切。`m2mr doctor` / `m2mr run` 偵測到兩個人時會直接停止，不會進入擷取步驟。
+預設每段影片中只能有一個人，而且人物必須**從頭到腳都在畫面內**，不能被裁切。`m2mr doctor` / `m2mr run` 偵測到兩個人時會直接停止，不會進入擷取步驟。要跑多人影片，加上 `--people 0`（抽出所有被追蹤的人）或 `--people N`（只取前 N 個面積最大的人）。
 
 ## 快速開始
 
@@ -140,6 +140,16 @@ m2mr run --skeleton outputs/<上次的執行目錄>/skeleton_motion.npz --rig as
 ```bash
 m2mr run --video assets/video/dance.mp4 --rig assets/mixamo/Vampire.fbx
 ```
+
+### 多人影片（`--people`）
+
+`--people 0` 抽出畫面裡所有通過面積／時長門檻的追蹤人物；`--people N` 只取前 N 個。執行會逐人輸出 `skeleton_motion_p<i>.npz`、`mixamo_rotations_p<i>.npz`、`mixamo_character_p<i>.glb`，並把清單寫進 `run.json` 的 `people`。預設 `--people 1` 仍是單人路徑，多人鏡頭照舊在擷取前被擋下。
+
+```bash
+m2mr run --video assets/video/group_dance.mp4 --people 0
+```
+
+多人路徑目前只進命令列；Blender Extension UI 尚未暴露 `--people`。
 
 ### 5. 使用一張照片（靜態姿勢）
 
@@ -197,7 +207,7 @@ m2mr run --video assets/video/dance.mp4 --detect-hands --hand-smooth 0.08
 ```
 outputs/20260829_193205_dance/          # 照片執行則是 …_pose/
 ├── run.json                            # 開始時間、輸入、完整指令
-├── skeleton_motion.npz                 # 人體 3D 骨架（可用 --skeleton 重複利用）
+├── skeleton_motion.npz                 # 人體 3D 骨架 + 頭部旋轉（可用 --skeleton 重複利用）
 ├── mixamo_rotations.npz                # Mixamo 每根骨骼的旋轉
 ├── mixamo_character.glb                # 已蒙皮角色，可匯入 Blender / Unity
 ├── diagnostics.json                    # 穿模報告（見快速開始第 6 步）

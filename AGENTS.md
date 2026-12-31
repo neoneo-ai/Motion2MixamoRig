@@ -22,7 +22,7 @@ A run needs SMPL-X, a Mixamo character, and either a video or a still:
 | --- | --- | --- |
 | SMPL-X body model | `assets/body_models/smplx/SMPLX_NEUTRAL.npz` | https://smpl-x.is.tue.mpg.de/ (registration) |
 | Mixamo character | `assets/mixamo/<Name>.fbx` (FBX Binary, T-pose) | https://www.mixamo.com/ (Adobe account) |
-| Input video | `assets/video/<name>.mp4` | one clearly visible person (group shots fail preflight) |
+| Input video | `assets/video/<name>.mp4` | default: one clearly visible person; multi-person videos require `--people 0` / `--people N` |
 | Input still | `assets/image/<name>.jpg` | one clearly visible person, head to toe (optional; `--image`) |
 
 Inference weights (~5 GB) auto-download into `weights/` on the first run.
@@ -44,6 +44,7 @@ m2mr diagnose outputs/<run> [--visualize] [--threshold-cm N]      # re-check sel
 
 `--video` / `--image` and `--rig` combine freely (not `--video` with `--image`).
 Extraction is the slow step; reuse it with `--skeleton` when only the rig changes.
+Mixamo Spine/Spine1 use global torso aims (`pelvis -> spine3` / `pelvis -> neck`), not adjacent SMPL segment aims, to keep the back straight.
 
 ## After a generation
 
@@ -112,7 +113,7 @@ Smoke-test checklist: [`docs/blender-extension.md`](docs/blender-extension.md).
 Each run writes `outputs/<YYYYMMDD_HHMMSS>_<source>/`:
 
 - `run.json` — inputs, timings, output listing
-- `skeleton_motion.npz` — 3D human skeleton (24 SMPL joints, Y-up meters) + `foot_contact` (F, 4: left ankle, left foot, right ankle, right foot static probability from GVHMR; older runs read it from `cache/*/hmr4d_results.pt`)
+- `skeleton_motion.npz` — 3D human skeleton (24 SMPL joints, Y-up meters) + `foot_contact` (F, 4: left ankle, left foot, right ankle, right foot static probability from GVHMR; older runs read it from `cache/*/hmr4d_results.pt`) + `joint_rotations` (F, 24, 3, 3 SMPL global rotations from `smpl_params_global`; drives Head twist) + `source_position` / `source_position_track` (multi-person group-relative x/z estimates from YOLO boxes)
 - `mixamo_rotations.npz` — per-bone animation rotations (quaternion wxyz; convention string inside)
 - `mixamo_character.glb` — skinned character + clip (glTF 2.0; Blender: File → Import → glTF 2.0)
 - `diagnostics.json` — self-intersection report on the GLB (body-part pairs, frame ranges, depth in cm; frames counted from 0); summary also in `run.json`. Parts joined at a joint are not compared. No floor check. `m2mr diagnose <run> [--visualize] [--threshold-cm N]` re-checks a run; `--visualize` adds `diagnostics.html`. The report's 3D view keeps fixed floor markers on y=0 (0.5 m crosses, larger metre marks, green origin) so movement can be judged against the floor. Eye notes on that motion are a separate file; see Review notes.
@@ -167,7 +168,7 @@ Handing this file back with the GLB or the skeleton is the revision pass in Afte
 - `motion2mixamorig/paths.py` — all filesystem locations
 - `motion2mixamorig/extract.py` — clip timing helpers, plus `foot_contact_from_raw`
 - `motion2mixamorig/extractors/` — body extractors (`gvhmr`) and the HaMeR finger pass (`hamer.py`, `--detect-hands`)
-- `motion2mixamorig/mixamo/hand_retarget.py` — MANO finger rotations onto the 30 Mixamo finger bones
+- `motion2mixamorig/mixamo/hand_retarget.py` — MANO finger rotations onto the 30 Mixamo finger bones; MANO wrist global rotation also locks Mixamo Hand palm twist
 - `motion2mixamorig/mixamo/` — FBX parsing, FK, retargeting, skinning, rendering
 - `motion2mixamorig/mixamo/foot_lock.py` — pins planted feet (ball first, else heel) with two-bone leg IK, shifting the hips when a straight leg cannot reach; summary in `run.json` → `foot_lock`
 - `motion2mixamorig/mixamo/ground.py` — shifts the hips so the planted sole sits on y = 0; summary in `run.json` → `ground`

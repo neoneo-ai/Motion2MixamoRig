@@ -28,7 +28,11 @@ HAND_JOINT_NAMES = (
 HAND_POSE_CONVENTION = (
     "MANO parent-relative rotation matrices relative to the flat MANO template "
     "(no hand_mean added); index 0 = left hand (mirrored back from HaMeR's "
-    "right-hand prediction), index 1 = right hand."
+    "right-hand prediction), index 1 = right hand. "
+    "[local patch 2026-12-30] hand_pose holds the 15 FINGER joints only; the "
+    "wrist's global orientation lives in hand_orient (F, 2, 3, 3, camera "
+    "frame, MANO template axes, left mirrored the same way). hand_cam_to_world "
+    "(3, 3) maps camera axes into the extractor's human world frame."
 )
 HAND_MODEL_NAME = "hamer"
 
@@ -291,8 +295,14 @@ class HamerHandModel:
         patch = (patch - IMAGE_MEAN) / IMAGE_STD
         return np.ascontiguousarray(patch.transpose(2, 0, 1)), center, size
 
-    def predict(self, patches: np.ndarray, is_right: np.ndarray) -> np.ndarray:
-        """MANO joint rotations for a batch. Left hands are mirrored back."""
+    def predict(self, patches: np.ndarray, is_right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """MANO finger rotations + wrist global orientation for a batch.
+
+        Left hands are mirrored back. [local patch 2026-12-30] global_orient was
+        discarded before; without it the hand's own orientation (palm normal)
+        cannot be recovered — hand_pose[..., 0] is the index1 finger joint, not
+        the wrist.
+        """
         import torch
 
         x = torch.from_numpy(np.asarray(patches, dtype=np.float32)).to(self.device)
@@ -300,9 +310,14 @@ class HamerHandModel:
             feats = self.backbone(x[:, :, :, 32:-32])
             params, _cam = self.head(feats)
         hp = params["hand_pose"].float().cpu().numpy()
+        orient = params["global_orient"].float().cpu().numpy().reshape(x.shape[0], 3, 3)
         for i in np.flatnonzero(~np.asarray(is_right, dtype=bool)):
             hp[i] = _MIRROR @ hp[i] @ _MIRROR
-        return hp.reshape(x.shape[0], 15, 3, 3).astype(np.float32)
+            orient[i] = _MIRROR @ orient[i] @ _MIRROR
+        return (
+            hp.reshape(x.shape[0], 15, 3, 3).astype(np.float32),
+            orient.astype(np.float32),
+        )
 
 
 def _load_pose_and_boxes(cache_dir: Path, n_frames: int) -> tuple[np.ndarray, np.ndarray]:
@@ -347,6 +362,7 @@ def detect_on_cache(
     video_path = cache_dir / STAGED_VIDEO_NAME
     use_n = 1 if single_frame else n_frames
     pose = _blank_pose(use_n)
+    orient = np.tile(np.eye(3, dtype=np.float32), (use_n, 2, 1, 1))
     valid = np.zeros((use_n, 2), dtype=bool)
     model: HamerHandModel | None = None
     pending: list[tuple[int, int, np.ndarray, bool]] = []
@@ -355,12 +371,13 @@ def detect_on_cache(
         if not pending:
             return
         assert model is not None
-        rotations = model.predict(
+        rotations, globals_ = model.predict(
             np.stack([item[2] for item in pending]),
             np.array([item[3] for item in pending]),
         )
         for i, (frame, side, *_rest) in enumerate(pending):
             pose[frame, side] = rotations[i]
+            orient[frame, side] = globals_[i]
             valid[frame, side] = True
         pending.clear()
 
@@ -396,6 +413,7 @@ def detect_on_cache(
         cap.release()
     if single_frame and n_frames != 1:
         pose = np.repeat(pose, n_frames, axis=0)
+        orient = np.repeat(orient, n_frames, axis=0)
         valid = np.repeat(valid, n_frames, axis=0)
     if verbose:
         seen = valid.sum(axis=0)
@@ -405,13 +423,57 @@ def detect_on_cache(
         )
     with np.load(ensure_mano_npz()) as mano:
         template = np.asarray(mano["J"], dtype=np.float32)
-    return {
+    cam_to_world = cam_to_world_from_cache(cache_dir)
+    if verbose:
+        print("hand camera->world  " + ("found" if cam_to_world is not None else "not cached (hand_orient stays camera-frame)"))
+    out = {
         "hand_pose": pose,
+        "hand_orient": orient,
         "hand_valid": valid,
         "hand_template_joints": template,
         "hands": np.array(HAND_MODEL_NAME),
         "hand_pose_convention": np.array(HAND_POSE_CONVENTION),
     }
+    if cam_to_world is not None:
+        out["hand_cam_to_world"] = np.asarray(cam_to_world, dtype=np.float32)
+    return out
+
+
+def _rotation_from_axis_angle(aa: np.ndarray) -> np.ndarray:
+    """Rodrigues: axis-angle (3,) -> 3x3 rotation matrix."""
+    aa = np.asarray(aa, dtype=np.float64).reshape(3)
+    theta = float(np.linalg.norm(aa))
+    if theta < 1e-12:
+        return np.eye(3)
+    k = aa / theta
+    kx = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    return np.eye(3) + np.sin(theta) * kx + (1.0 - np.cos(theta)) * (kx @ kx)
+
+
+def cam_to_world_from_cache(cache_dir: Path) -> np.ndarray | None:
+    """Camera -> human-world rotation from the GVHMR cache next to the frames.
+
+    Same static-camera recipe gvhmr's `_world_transl_from_incam` uses: the
+    world- and camera-frame pelvis orientation of frame 0 differ exactly by the
+    camera pose. Needed because HaMeR's global_orient lives in the camera frame
+    while the body skeleton (joints_3d / joint_rotations) is in the world frame.
+    """
+    hmr = Path(cache_dir) / "hmr4d_results.pt"
+    if not hmr.is_file():
+        return None
+    try:
+        import torch
+
+        pred = torch.load(hmr, map_location="cpu", weights_only=False)
+        gl = pred.get("smpl_params_global")
+        ic = pred.get("smpl_params_incam")
+        if not gl or not ic:
+            return None
+        r_gl = _rotation_from_axis_angle(_as_numpy(gl["global_orient"])[0])
+        r_ic = _rotation_from_axis_angle(_as_numpy(ic["global_orient"])[0])
+        return r_gl @ r_ic.T
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def append_hands(skeleton_npz: Path, arrays: dict[str, np.ndarray]) -> Path:

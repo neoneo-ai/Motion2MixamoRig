@@ -22,6 +22,10 @@ class HumanMotion:
     path: Path
     # (F, 4) static probability: left ankle, left foot, right ankle, right foot.
     foot_contact: np.ndarray | None = None
+    # (F, J, 3, 3) optional global joint rotations in extractor world coordinates.
+    joint_rotations: np.ndarray | None = None
+    # (3, 3) optional camera -> human-world rotation (HaMeR hand_orient is camera-frame).
+    hand_cam_to_world: np.ndarray | None = None
 
     @property
     def n_frames(self) -> int:
@@ -60,6 +64,16 @@ def load_human_motion(path: Path) -> HumanMotion:
         contact = np.asarray(data["foot_contact"], dtype=np.float64)
     else:
         contact = foot_contact_from_cache(path, len(joints))
+    joint_rotations = (
+        np.asarray(data["joint_rotations"], dtype=np.float64)
+        if "joint_rotations" in data.files
+        else None
+    )
+    hand_cam_to_world = (
+        np.asarray(data["hand_cam_to_world"], dtype=np.float64)
+        if "hand_cam_to_world" in data.files
+        else None
+    )
     return HumanMotion(
         joints_3d=joints,
         joint_names=names,
@@ -68,6 +82,8 @@ def load_human_motion(path: Path) -> HumanMotion:
         root_translation=root,
         path=path,
         foot_contact=contact,
+        joint_rotations=joint_rotations,
+        hand_cam_to_world=hand_cam_to_world,
     )
 
 

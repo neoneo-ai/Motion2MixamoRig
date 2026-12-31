@@ -26,6 +26,7 @@ from .diagnose import DIAGNOSTICS_JSON, diagnose_run, summary_line
 from .extractors import DEFAULT_EXTRACTOR, get_extractor
 from .extractors.base import read_extractor_name
 from .extractors.hamer import (
+    HAND_MODEL_NAME,
     detect_and_append,
     find_body_cache,
     read_hands_name,
@@ -85,6 +86,148 @@ def save_mixamo_rotations(
     return out_npz
 
 
+def _run_multi_pipeline(
+    video: Path | None,
+    rig: Path,
+    *,
+    device: str = "cpu",
+    extractor: str = DEFAULT_EXTRACTOR,
+    detect_hands: bool = False,
+    hand_smooth_s: float = 0.08,
+    verbose: bool = True,
+    output_dir: Path | None = None,
+    progress: ProgressWriter | None = None,
+    progress_jsonl: Path | None = None,
+    foot_lock: bool = True,
+    foot_lock_ik_smooth_s: float = 0.05,
+    max_people: int = 0,
+) -> Path:
+    """Multi-person `m2mr run`: one video, one skeleton + GLB per tracked person."""
+    if video is None:
+        raise ValueError("multi-person runs need a video")
+    video = Path(video).resolve()
+    rig = Path(rig).resolve()
+    started = datetime.now()
+    t0 = time.time()
+    if output_dir is not None:
+        run_dir = Path(output_dir).resolve()
+        run_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        run_dir = paths.new_run_dir(video, started)
+    print(f"run directory  {run_dir}")
+
+    writer = progress if progress is not None else ProgressWriter(progress_jsonl)
+    stage = "extract"
+    try:
+        writer.emit("extract", 0.15, "Extracting human motion")
+        ex = get_extractor(extractor)
+        extract_people = getattr(ex, "extract_people", None)
+        if extract_people is None:
+            raise ValueError(f"extractor {extractor} does not support --people")
+        label = "all tracked people" if max_people == 0 else f"{max_people} people"
+        print(f"extracting human motion from {video.name} ({label})")
+        people = extract_people(
+            video,
+            run_dir,
+            work_dir=run_dir / "cache",
+            max_people=max_people,
+            device=device,
+            verbose=verbose,
+            detect_hands=detect_hands,
+        )
+        if not people:
+            raise ValueError("no person was detected")
+
+        stage = "retarget"
+        writer.emit("retarget", 0.70, "Retargeting animation")
+        print(f"calibrating rig {rig.name}")
+        calibration = load_calibration(rig)
+        rest_err = verify_rest_fk(calibration.skeleton_rig)
+        mapping = build_mapping(calibration, verbose=verbose)
+        asset = load_character_asset(rig, textures=True)
+        skin_err = rest_skin_error(asset)
+        if verbose:
+            print(f"rest FK error  {rest_err:.3e}   rest skin error {skin_err:.3e} cm")
+
+        stage = "export"
+        writer.emit("export", 0.85, "Writing GLBs")
+        reports: list[dict] = []
+        for person in people:
+            idx = int(person["index"])
+            motion_npz = Path(person["skeleton"])
+            motion: HumanMotion = load_human_motion(motion_npz)
+            frames = list(range(motion.n_frames))
+            hands = load_hand_motion(motion_npz, smooth_s=hand_smooth_s)
+            hand_mapping = None
+            if hands is not None:
+                hand_mapping = build_hand_mapping(asset.rig, hands.template_joints, verbose=verbose)
+            anim = build_animation(
+                motion,
+                mapping,
+                frames,
+                verbose=verbose,
+                foot_lock=foot_lock,
+                foot_lock_ik_smooth_s=foot_lock_ik_smooth_s,
+                asset=asset,
+                hands=hands,
+                hand_mapping=hand_mapping,
+            )
+            rotations_npz = run_dir / f"mixamo_rotations_p{idx}.npz"
+            save_mixamo_rotations(
+                anim,
+                mapping,
+                rig,
+                rotations_npz,
+                extra_bones=list(hand_mapping.bones) if hand_mapping is not None else None,
+            )
+            glb_path = run_dir / f"mixamo_character_p{idx}.glb"
+            write_glb(glb_path, asset, anim.r_anim_rig, anim.hips_cm_rig, anim.fps)
+            print(f"saved {glb_path}")
+            reports.append(
+                {
+                    "index": idx,
+                    "track_id": int(person.get("track_id", -1)),
+                    "fps": float(motion.fps),
+                    "n_frames": motion.n_frames,
+                    "hands": read_hands_name(motion_npz),
+                    "foot_lock": anim.foot_lock,
+                    "ground": anim.ground,
+                    "skeleton": motion_npz.name,
+                    "mixamo_rotations": rotations_npz.name,
+                    "mixamo_character_glb": glb_path.name,
+                }
+            )
+
+        report = {
+            "status": "completed",
+            "started": started.isoformat(timespec="seconds"),
+            "elapsed_s": round(time.time() - t0, 1),
+            "command": sys.argv,
+            "video": str(video),
+            "image": None,
+            "rig": str(rig),
+            "device": device,
+            "extractor": extractor,
+            "hand_smooth_s": hand_smooth_s if any(r["hands"] for r in reports) else None,
+            "finger_bones": 0,
+            "fps": max((r["fps"] for r in reports), default=0.0),
+            "n_frames": max((r["n_frames"] for r in reports), default=0),
+            "rest_fk_error": rest_err,
+            "rest_skin_error_cm": skin_err,
+            "people": reports,
+            "previews": "skipped",
+        }
+        write_run_json(run_dir, report)
+        writer.emit("done", 1.0, "Completed")
+        print(f"done in {report['elapsed_s']}s  ->  {run_dir}")
+        return run_dir
+    except Exception as exc:
+        error_code, message = classify_error(exc)
+        write_failed_report(run_dir, stage=stage, error_code=error_code, message=message)
+        writer.emit("failed", _failed_progress(stage), message)
+        raise
+
+
 def run_pipeline(
     video: Path | None,
     rig: Path,
@@ -101,6 +244,8 @@ def run_pipeline(
     progress_jsonl: Path | None = None,
     no_preview: bool = False,
     foot_lock: bool = True,
+    people: int = 1,
+    foot_lock_ik_smooth_s: float = 0.05,
 ) -> Path:
     """Full pipeline for one video or still + one rig. Returns the run directory.
 
@@ -108,22 +253,50 @@ def run_pipeline(
     reuses a previous run's file and skips extraction entirely. A still is
     handed to the extractor as-is; GVHMR turns it into a short hold clip.
 
+    `people` requests a multi-person video run: 1 keeps the single-subject
+    path, N extracts the N largest tracked people, and 0 extracts every tracked
+    person. `--people` writes one `skeleton_motion_p<i>.npz` plus one
+    `mixamo_character_p<i>.glb` per person.
+
     `output_dir` writes this run into a caller-chosen folder (used by the
     Blender extension). When omitted, a timestamped directory is created.
     `no_preview` still writes the NPZ/GLB products but skips rendered previews.
     `foot_lock` pins planted feet using GVHMR's foot contact (when available).
+    `foot_lock_ik_smooth_s` low-passes the IK inputs (hip/knee/ankle/ball) so the
+    knee does not chase extractor noise; the pinned target itself is untouched.
     """
-    if image is None and video is None:
-        raise ValueError("run_pipeline needs a video or an image")
     if image is not None:
         image = Path(image).resolve()
     if video is not None:
         video = Path(video).resolve()
     rig = Path(rig).resolve()
+    if people != 1:
+        if image is not None:
+            raise ValueError("multi-person runs need --video")
+        if skeleton_npz is not None:
+            raise ValueError("multi-person runs cannot reuse --skeleton")
+        return _run_multi_pipeline(
+            video,
+            rig,
+            device=device,
+            extractor=extractor,
+            detect_hands=detect_hands,
+            hand_smooth_s=hand_smooth_s,
+            verbose=verbose,
+            output_dir=output_dir,
+            progress=progress,
+            progress_jsonl=progress_jsonl,
+            foot_lock=foot_lock,
+            foot_lock_ik_smooth_s=foot_lock_ik_smooth_s,
+            max_people=people,
+        )
     started = datetime.now()
     t0 = time.time()
     source = image if image is not None else video
-    assert source is not None
+    if source is None:
+        if skeleton_npz is None:
+            raise ValueError("run_pipeline needs a video, an image, or --skeleton")
+        source = Path(skeleton_npz).resolve()
     if output_dir is not None:
         run_dir = Path(output_dir).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -140,7 +313,8 @@ def run_pipeline(
         if skeleton_npz is not None:
             import shutil
 
-            shutil.copy2(skeleton_npz, motion_npz)
+            if Path(skeleton_npz).resolve() != motion_npz.resolve():
+                shutil.copy2(skeleton_npz, motion_npz)
             print(f"reusing skeleton from {skeleton_npz}")
         else:
             if image is not None:
@@ -200,6 +374,7 @@ def run_pipeline(
             frames,
             verbose=verbose,
             foot_lock=foot_lock,
+            foot_lock_ik_smooth_s=foot_lock_ik_smooth_s,
             asset=asset,
             hands=hands,
             hand_mapping=hand_mapping,
@@ -248,8 +423,9 @@ def run_pipeline(
                 )
                 outputs["images"] = {k: f"images/{v.name}" for k, v in previews.items()}
             else:
+                if extract_video is None:
+                    raise ValueError("source-free skeleton runs need --no-preview")
                 print("rendering result videos")
-                assert extract_video is not None
                 previews = render_run_videos(
                     anim,
                     asset,

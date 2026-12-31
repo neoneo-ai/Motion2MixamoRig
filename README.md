@@ -14,7 +14,7 @@
 
 Transfer the motion of a person in a video — or the pose in a still photo — onto an Adobe Mixamo-rigged 3D character.
 
-For game developers: give it a **single-person** action video (or a still) and a Mixamo character; it writes preview videos plus a skinned character file (`.glb`) you can drop into Blender or Unity.
+For game developers: give it a **single-person** action video (or a still) and a Mixamo character; it writes preview videos plus a skinned character file (`.glb`) you can drop into Blender or Unity. For a group shot, `m2mr run --people 0` tracks the people in the clip and writes one `.glb` per person.
 
 > Motion2MixamoRig is currently experimental. Version 0.1.8 is the command-line pipeline. This repository also includes a Blender 4.2+ Extension that runs that same pipeline in an external Python environment. Building the add-on from source: [`blender_extension/README.md`](blender_extension/README.md).
 
@@ -82,7 +82,7 @@ This repository does not ship these files; you have to fetch them. The SMPL-X fi
 |---|---|---|
 | SMPL-X body model | `assets/body_models/smplx/SMPLX_NEUTRAL.npz` | Register at [SMPL-X](https://smpl-x.is.tue.mpg.de/) and download it |
 | Mixamo character FBX | `assets/mixamo/Y_Bot.fbx` | With an Adobe account, download Y Bot (or any other Mixamo-rigged character) from [Mixamo](https://www.mixamo.com) |
-| Action video | `assets/video/<your_clip>.mp4` | A clip with **exactly one** clearly visible person, **head to toe in frame the whole time** (you may keep several files; each run uses the most recently added) |
+| Action video | `assets/video/<your_clip>.mp4` | By default: a clip with **exactly one** clearly visible person, **head to toe in frame the whole time**. With `--people 0`, a group clip is allowed and every tracked person becomes a separate run output |
 | Pose still (optional) | `assets/image/<your_photo>.jpg` | A photo with **exactly one** clearly visible person, **head to toe in frame**. Use with `--image` |
 | MANO right hand (only for `--detect-hands`) | `assets/body_models/mano/MANO_RIGHT.pkl` | Register at [MANO](https://mano.is.tue.mpg.de/) and download **Models & Code**. A body-only run does not need this file |
 
@@ -90,7 +90,7 @@ Note: Mixamo's download is named `Y Bot.fbx` (**space**), one character off from
 Rename it to the underscore form and it becomes the default rig (`m2mr run` without `--rig`). Leaving the space is fine too — if `Y_Bot.fbx` is missing, the first `.fbx` in `assets/mixamo/` is used.
 
 `assets/video/` can hold several videos. Without `--video` or `--image`, the run uses the file **most recently added** to `assets/video/`; if that folder is empty it falls back to the latest still in `assets/image/`.
-Each clip or photo must show only one person, **head to toe in frame** — nothing cropped at the edges. `m2mr doctor` / `m2mr run` stop before extraction if two people are in view.
+Each clip must default to one person, **head to toe in frame** — nothing cropped at the edges. `m2mr doctor` / `m2mr run` stop before extraction if two people are in view. Pass `--people 0` (all tracked people) or `--people N` (the N largest tracked people) to run a multi-person video.
 
 ## Quick Start
 
@@ -140,6 +140,16 @@ m2mr run --skeleton outputs/<previous-run-dir>/skeleton_motion.npz --rig assets/
 ```bash
 m2mr run --video assets/video/dance.mp4 --rig assets/mixamo/Vampire.fbx
 ```
+
+### A multi-person video (`--people`)
+
+`--people 0` extracts every tracked person in the clip, and `--people N` takes the N largest tracks. The run writes one `skeleton_motion_p<i>.npz`, one `mixamo_rotations_p<i>.npz`, and one `mixamo_character_p<i>.glb` per person, recorded under `people` in `run.json`. The default `--people 1` keeps the single-person path and rejects group shots.
+
+```bash
+m2mr run --video assets/video/group_dance.mp4 --people 0
+```
+
+This multi-person path is CLI-only for now; the Blender extension UI has not exposed `--people` yet.
 
 ### 5. A still photo (static pose)
 
@@ -197,7 +207,7 @@ Each `m2mr run` creates a directory named by **the time the command started**. T
 ```
 outputs/20260829_193205_dance/          # or …_pose/ for a still
 ├── run.json                            # start time, inputs, full command
-├── skeleton_motion.npz                 # 3D human skeleton (reuse with --skeleton)
+├── skeleton_motion.npz                 # 3D human skeleton + head rotations (reuse with --skeleton)
 ├── mixamo_rotations.npz                # per-bone Mixamo rotations
 ├── mixamo_character.glb                # skinned character, import into Blender / Unity
 ├── diagnostics.json                    # self-intersection report (see Quick Start step 6)
